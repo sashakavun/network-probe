@@ -1,0 +1,88 @@
+name: Anonymous network probe
+
+on:
+  schedule:
+    - cron: '2-57/5 * 17-21 12 *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/probe.yml'
+      - 'probe.py'
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: anonymous-network-probe
+  cancel-in-progress: false
+
+jobs:
+  measure:
+    if: github.repository == 'sashakavun/network-probe' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Check measurement window
+        id: window
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -eu
+          if [ "$(date -u +%s)" -ge "$(date -u -d '2026-12-21 06:00:00Z' +%s)" ]; then
+            echo "active=false" >> "$GITHUB_OUTPUT"
+            if ! gh api --method PUT "repos/$GITHUB_REPOSITORY/actions/workflows/probe.yml/disable" >/dev/null 2>&1; then
+              echo "::warning::Measurement window closed; automatic disabling failed. Disable this workflow manually."
+            fi
+          else
+            echo "active=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Check out trusted source
+        if: steps.window.outputs.active == 'true'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Validate prerequisites
+        if: steps.window.outputs.active == 'true'
+        shell: bash
+        run: |
+          set -eu
+          python3 -m py_compile probe.py
+          command -v dig >/dev/null
+      - name: Measure without credentials or raw output
+        if: steps.window.outputs.active == 'true'
+        env:
+          TARGET_A: ${{ secrets.TARGET_A }}
+          TARGET_B: ${{ secrets.TARGET_B }}
+          TARGET_C: ${{ secrets.TARGET_C }}
+        shell: bash
+        run: |
+          set -eu
+          python3 probe.py "$RUNNER_TEMP/probe.jsonl"
+      - name: Publish sanitized daily record
+        if: steps.window.outputs.active == 'true'
+        shell: bash
+        run: |
+          set -eu
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git pull --rebase origin main
+          python3 - "$RUNNER_TEMP/probe.jsonl" <<'PY'
+          import json, pathlib, sys, datetime, re
+          record = json.loads(pathlib.Path(sys.argv[1]).read_text())
+          day = datetime.datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00")).date().isoformat()
+          # Only accept fixed labels and expected schema; never print payload on errors.
+          assert record["schema"] == 1
+          assert [x["target"] for x in record["targets"]] == ["target_a", "target_b", "target_c", "control"]
+          assert re.fullmatch(r"[0-9]+", record["run_id"])
+          dest = pathlib.Path("results") / (day + ".jsonl")
+          dest.parent.mkdir(exist_ok=True)
+          with dest.open("a", encoding="utf-8") as handle:
+              handle.write(json.dumps(record, separators=(",", ":"), ensure_ascii=True) + "\n")
+          PY
+          git add results/
+          git commit -m "Record anonymous network sample"
+          git push origin HEAD:main
